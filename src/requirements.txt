@@ -1,0 +1,52 @@
+Design an in-memory PUB-SUB / MQ system.
+
+Functional Requirements:-
+1) Topics: Ability to create topics with unique identifiers
+2) Publishers: Any producer can publish messages to a given topic sync or async
+3) Subscribers/ Consumers: Multiple consumers can subscribe to one or more topics
+4) Decoupled delivery: A slow consumer should never block other consumers or publisher.
+5) Consumer Groups (Kafka model):
+    5.1) Fan-out: Different subscriber group each get all messages.
+    5.2) Load-balanced/ P2P: Within same consumer group a message is consumed by only one worker
+6) Offset Management: Consumers maintain their own consumption offset and can replay or resume.
+
+Non-Functional Requirements:-
+1) Thread Safety: Concurrent publish and consume operations without race conditions or deadlock.
+2) Extensibility: Pluggable retry mechanisms, dispatch strategies, or DLQ (Dead Letter Queue)
+3) Memory Efficient: Avoid unbounded memory leaks while maintaining message buffers.
+
+Architecture:
+                 +-------------------+
+                 |   MessageBroker   |
+                 +---------+---------+
+                           |
+             +-------------+-------------+
+             |                           |
+     +-------v-------+           +-------v-------+
+     |    Topic A    |           |    Topic B    |
+     +-------+-------+           +---------------+
+             |
+   +---------+---------+
+   |                   |
++--v-------------+  +--v-------------+
+| TopicSubscriber|  | TopicSubscriber|
+| (Offset: 2)    |  | (Offset: 0)    |
+| [Worker Thread]|  | [Worker Thread]|
++--------+-------+  +--------+-------+
+         |                   |
+   +-----v-----+       +-----v-----+
+   | Consumer1 |       | Consumer2 |
+   +-----------+       +-----------+
+
+Key SDE 2 Design Decisions:-
+
+Q) Why Not Simple Observer?
+A) In a pure Observer pattern, topic.publish() loops through observers and calls observer.update() directly on the caller thread. If Subscriber B sleeps or calls a third-party API, the publisher thread is blocked. We decouple dispatch using worker threads per subscriber.
+
+Q) Offset-Based Log vs Queue Removal:
+A) Instead of popping messages off a queue (which destroys them for other subscribers), we store messages in an append-only log per topic and maintain an integer offset per subscriber.
+
+Q) Thread Safety Primitives:
+1) ConcurrentHashMap for topic registry.
+2) AtomicInteger / synchronized locks for offset increments.
+3) ExecutorService / dedicated worker loops with wait()/notifyAll() or condition variables.

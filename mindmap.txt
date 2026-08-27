@@ -1,0 +1,52 @@
+This is the complete end-to-end architectural breakdown of the Pub-Sub / Message Broker LLD we built for your targeted SDE 2 prep.
+The system is designed to be highly concurrent, thread-safe, and asynchronous, ensuring fast publishers are never blocked by slow consumers.
+
+1. Domain Models (The Foundation)
+The foundational classes establish strict rules for how data exists in memory to prevent thread collision.
+
+Message.java: Represents the event payload. Every field is final, and values are set strictly in the constructor.
+This guarantees immutability. When passing objects across dozens of worker threads, an immutable message ensures no rogue thread can alter the
+payload and corrupt the data for other consumers.
+
+ISubscriber.java: A simple interface defining the contract (consume(Message)) for any client that wants to read messages.
+
+TopicSubscriber.java: This is the Kafka-style secret weapon. Instead of the topic tracking who has read what, this wrapper binds an ISubscriber
+to a personal AtomicLong offset. Because the offset is atomic, background threads can safely increment it using .compareAndSet() without
+requiring heavy synchronized locks.
+
+2. The Shared Log (Topic)
+The Topic.java class acts as the central data channel and routing hub for a specific category of messages (e.g., "System-Logs").
+
+Thread-Safe Collections: It uses CopyOnWriteArrayList for both the message log and the subscriber registry.
+This allows the system to iterate through subscribers safely, even if a new subscriber joins the topic at the exact same millisecond.
+
+Append-Only Log: When addMessage() is called, the message is permanently appended to the list.
+
+Targeted Wake-Ups: After appending the message, the topic loops through its active TopicSubscriber list.
+It briefly synchronizes on each subscriber object solely to call notify().
+This specifically wakes up the exact background threads waiting for new data on this topic.
+
+3. The Asynchronous Engine (SubscriberWorker)
+The SubscriberWorker.java class is a Runnable task that acts as the decoupled engine of the system.
+This prevents a SlowConsumer from freezing the publisher.
+
+The Infinite Loop: When submitted to a thread pool, this worker enters a while(true) loop, continuously checking its personal
+offset against the Topic's total message count.
+
+Zero CPU Waste (wait): If the worker's offset indicates it has read all available messages (currentOffset >= topic.getMessages().size()),
+it enters a synchronized block and calls topicSubscriber.wait(). The thread goes to sleep, consuming zero CPU cycles until the Topic calls notify().
+
+Lock-Free Consumption: When awoken, the worker fetches the new message while inside the lock,
+but immediately exits the synchronized block before calling topicSubscriber.getSubscriber().consume().
+If a consumer takes 5 seconds to process a video, it does so lock-free, allowing the rest of the system to continue moving at maximum speed.
+
+4. The Orchestrator (MessageBroker)
+The MessageBroker.java class is the facade that your main application interacts with. It hides all the complex threading logic from the end user.
+
+Topic Registry: It stores all active topics in a ConcurrentHashMap, allowing multiple publishers to route messages to different topics simultaneously
+ without race conditions.
+
+The Thread Pool: It instantiates an ExecutorService (a fixed pool of background threads).
+
+Wiring the Engine: When you call subscribe(), the broker wraps your consumer in a TopicSubscriber, registers it to the Topic,
+ and then submits a brand new SubscriberWorker to the thread pool. This immediately kicks off the infinite wait/notify loop in the background.
